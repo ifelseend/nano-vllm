@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="UTF-8">
+<title>Nano-vLLM 架构图</title>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
+<style>
+  body { font-family: 'Inter', system-ui, sans-serif; background: #0f172a; color: #e2e8f0; padding: 40px; }
+  h1 { text-align: center; color: #38bdf8; margin-bottom: 10px; }
+  h2 { color: #a78bfa; border-bottom: 1px solid #334155; padding-bottom: 8px; margin-top: 50px; }
+  .diagram { background: #1e293b; border-radius: 12px; padding: 30px; margin: 20px 0; box-shadow: 0 4px 20px rgba(0,0,0,0.3); }
+  p.desc { color: #94a3b8; font-size: 14px; line-height: 1.6; margin-bottom: 16px; }
+</style>
+</head>
+<body>
+<h1>📐 Nano-vLLM 架构图集</h1>
+
+<h2>1. 整体架构</h2>
+<p class="desc">展示 nano-vllm 的模块依赖关系：用户入口 → 引擎 → 调度器/模型执行器 → 算子层。</p>
+<div class="diagram">
+<pre class="mermaid">
+graph TD
+    User["用户代码"] --> LLM["LLM (llm.py)"]
+    LLM --> Engine["LLMEngine (llm_engine.py)"]
+    Engine --> Scheduler["Scheduler (scheduler.py)"]
+    Engine --> Runner["ModelRunner (model_runner.py)"]
+    Scheduler --> BlockMgr["BlockManager (block_manager.py)"]
+    Scheduler --> Seq["Sequence (sequence.py)"]
+    Runner --> Model["Qwen3ForCausalLM (qwen3.py)"]
+    Runner --> Sampler["Sampler (sampler.py)"]
+    Model --> Layers["Layers 层"]
+    Layers --> Attn["Attention + Triton Kernel"]
+    Layers --> Linear["TP Linear Layers"]
+    Layers --> RoPE["RotaryEmbedding"]
+    Layers --> Norm["RMSNorm"]
+    Layers --> Act["SiluAndMul"]
+    Layers --> Embed["VocabParallelEmbedding"]
+</pre>
+</div>
+
+<h2>2. 初始化流程</h2>
+<p class="desc">LLMEngine 初始化时：创建 Config → 启动 TP 子进程 → 创建 rank=0 的 ModelRunner → 创建 Scheduler。</p>
+<div class="diagram">
+<pre class="mermaid">
+sequenceDiagram
+    participant User
+    participant LLMEngine
+    participant ModelRunner
+    participant Scheduler
+
+    User->>LLMEngine: __init__(model, **kwargs)
+    LLMEngine->>LLMEngine: 创建 Config
+    loop 对于 rank 1..N-1 (TP > 1)
+        LLMEngine->>ModelRunner: 启动子进程(spawn)
+    end
+    LLMEngine->>ModelRunner: 创建 rank=0 的 ModelRunner
+    LLMEngine->>Scheduler: 创建 Scheduler
+</pre>
+</div>
+
+<h2>3. 调度策略</h2>
+<p class="desc">Scheduler 的 schedule() 方法采用 Prefill 优先 + Decode 抢占策略。</p>
+<div class="diagram">
+<pre class="mermaid">
+flowchart TD
+    A["schedule()"] --> B{"waiting 队列有序列？"}
+    B -->|是| C["尝试 Prefill 调度"]
+    C --> D{"token数 ≤ max_batched_tokens？<br/>且能分配 block？"}
+    D -->|是| E["分配 KV Cache block<br/>加入 running 队列"]
+    D -->|否| F{"已调度到序列？"}
+    F -->|是| G["返回 prefill 批次"]
+    F -->|否| H["进入 Decode 调度"]
+    B -->|否| H
+    H --> I["从 running 队列取序列"]
+    I --> J{"能追加 block？"}
+    J -->|是| K["加入 decode 批次"]
+    J -->|否| L["抢占最后加入的序列"]
+</pre>
+</div>
+
+<h2>4. Qwen3 模型结构</h2>
+<p class="desc">标准 Decoder-only Transformer：Embedding → N × DecoderLayer → RMSNorm → LM Head。</p>
+<div class="diagram">
+<pre class="mermaid">
+graph TD
+    Input["input_ids"] --> Embed["VocabParallelEmbedding"]
+    Embed --> Layer1["DecoderLayer × N"]
+    Layer1 --> Norm["RMSNorm"]
+    Norm --> Head["ParallelLMHead → logits"]
+
+    subgraph DecoderLayer
+        LN1["input_layernorm<br/>(RMSNorm)"] --> Attn["Qwen3Attention"]
+        Attn --> LN2["post_attn_layernorm<br/>(RMSNorm)"]
+        LN2 --> MLP["Qwen3MLP<br/>(Gate+Up → SiLU*Mul → Down)"]
+    end
+</pre>
+</div>
+
+<h2>5. 完整推理流程</h2>
+<p class="desc">从 generate() 调用到返回结果的完整时序：调度 → 模型执行(Prefill/Decode) → 采样 → 后处理。</p>
+<div class="diagram">
+<pre class="mermaid">
+sequenceDiagram
+    participant User
+    participant Engine as LLMEngine
+    participant Sched as Scheduler
+    participant BM as BlockManager
+    participant MR as ModelRunner
+    participant Model as Qwen3
+
+    User->>Engine: generate(prompts)
+    Engine->>Sched: add(Sequence) × N
+
+    loop 直到所有序列完成
+        Engine->>Sched: schedule()
+        alt Prefill(有新请求)
+            Sched->>BM: allocate blocks(含 prefix cache 检测)
+            Sched-->>Engine: seqs, is_prefill=True
+        else Decode(继续生成)
+            Sched->>BM: may_append block
+            Sched-->>Engine: seqs, is_prefill=False
+        end
+
+        Engine->>MR: run(seqs, is_prefill)
+        MR->>MR: prepare inputs + set_context
+        alt Prefill 或 enforce_eager
+            MR->>Model: model(input_ids, positions)
+        else Decode + CUDA Graph
+            MR->>MR: graph.replay()
+        end
+        MR->>MR: sampler(logits, temperatures)
+        MR-->>Engine: token_ids
+
+        Engine->>Sched: postprocess(seqs, token_ids)
+        Sched->>Sched: 检查 EOS / max_tokens → 标记完成
+    end
+
+    Engine-->>User: outputs
+</pre>
+</div>
+
+<script>mermaid.initialize({theme:'dark', startOnLoad:true});</script>
+</body>
+</html>
